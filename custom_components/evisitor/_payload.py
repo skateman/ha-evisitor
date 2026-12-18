@@ -138,9 +138,8 @@ def build_check_in_request(
     surname, name = _split_surname_and_name(latest.get("SurnameAndName"))
     document_number = _split_document_number(latest.get("TravelDocumentTypeNumber"))
     city_of_birth = _city_of_birth(latest.get("DatePlaceOfBirth"))
-    address_parts = _split_address(latest.get("Address"))
-
     countries = lookup_cache.get("country") or []
+    address_parts = _split_address(latest.get("Address"), countries)
     citizenship = (
         _country_code_by_citizenship(latest.get("Citizenship"), countries)
         or _FALLBACK_COUNTRY
@@ -151,12 +150,7 @@ def build_check_in_request(
         )
         or citizenship
     )
-    country_of_residence = (
-        _country_code_by_national(
-            _country_label_at_end(latest.get("Address")), countries
-        )
-        or citizenship
-    )
+    country_of_residence = address_parts.country_code or citizenship
     document_type = (
         _document_type_code(
             latest.get("TravelDocumentTypeNumber"),
@@ -349,34 +343,35 @@ def _city_of_birth(value: str | None) -> str | None:
 class _AddressParts:
     street: str | None
     city: str | None
+    country_code: str | None = None
 
 
-def _split_address(value: str | None) -> _AddressParts:
+def _split_address(
+    value: str | None, countries: list[dict[str, Any]]
+) -> _AddressParts:
     """``"Hlavná 12 Trnava Slovačka Republika"`` ->
     ``street="Hlavná 12", city="Trnava"``.
 
-    Heuristic: strip the trailing 1-2 country tokens, then the next
-    last token is the city, the rest is the street.
+    Match the country suffix against the lookup before splitting the
+    remaining text into street and city.
     """
     if not value:
         return _AddressParts(None, None)
-    tokens = value.strip().split()
-    if len(tokens) <= 2:
-        return _AddressParts(None, None)
-    # Country is 1-2 trailing tokens. Most country labels are 1 word ("Mađarska")
-    # but "Slovačka Republika" is 2; we strip 2 if the second-to-last token is
-    # capitalised and looks like the country. Pragmatic guess: strip trailing 2,
-    # if that leaves nothing, strip 1.
-    head = tokens[:-2]
-    if not head:
-        head = tokens[:-1]
-    if not head:
-        return _AddressParts(None, None)
-    if len(head) == 1:
-        return _AddressParts(street=None, city=head[0])
-    city = head[-1]
-    street = " ".join(head[:-1])
-    return _AddressParts(street=street, city=city)
+    tokens = value.split()
+    for split_at in range(len(tokens)):
+        country_code = _country_code_by_national(" ".join(tokens[split_at:]), countries)
+        if country_code:
+            head = tokens[:split_at]
+            break
+    else:
+        head = tokens[:-2]
+        country_code = None
+
+    return _AddressParts(
+        street=" ".join(head[:-1]) or None,
+        city=head[-1] if head else None,
+        country_code=country_code,
+    )
 
 
 def _normalize_gender(value: str | None) -> str:

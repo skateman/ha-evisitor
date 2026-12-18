@@ -10,6 +10,7 @@ hassfest tooling.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,10 @@ import pytest
 from homeassistant.components.automation.config import async_validate_config_item
 from homeassistant.components.blueprint.models import Blueprint, BlueprintInputs
 from homeassistant.components.blueprint.schemas import BLUEPRINT_SCHEMA
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.script import Script
+from homeassistant.helpers.script_variables import ScriptVariables
 from homeassistant.util import yaml as ha_yaml
 
 BLUEPRINT_DIR = (
@@ -165,3 +169,88 @@ async def test_blueprint_substitutes_and_validates_with_telegram_defaults(
     # format <domain>.<name>" error.
     validated = await async_validate_config_item(hass, "regression-test", substituted)
     assert validated is not None
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "skip"])
+async def test_telegram_check_in_reports_only_confirmed_outcome(
+    hass: HomeAssistant, outcome: str
+) -> None:
+    path = BLUEPRINT_DIR / "auto_check_in.yaml"
+    blueprint = Blueprint(
+        ha_yaml.load_yaml(str(path)),
+        expected_domain="automation",
+        path=str(path),
+        schema=BLUEPRINT_SCHEMA,
+    )
+    person = "person.demo_user"
+    inputs = BlueprintInputs(
+        blueprint,
+        {
+            "use_blueprint": {
+                "path": path.name,
+                "input": {
+                    "person": [person],
+                    "platform": "telegram",
+                    "telegram_chat_id": "123",
+                },
+            },
+            "alias": "test",
+        },
+    )
+    config = await async_validate_config_item(hass, "test", inputs.async_substitute())
+    assert config is not None
+    calls: list[tuple[str, str | None]] = []
+
+    async def record(call: ServiceCall) -> None:
+        calls.append((call.service, call.data.get("message")))
+        if call.service == "check_in_person" and outcome == "failure":
+            raise HomeAssistantError("Residence city missing")
+
+    for service in ("send_message", "answer_callback_query", "edit_message"):
+        hass.services.async_register("telegram_bot", service, record)
+    hass.services.async_register("evisitor", "check_in_person", record)
+    script_vars = config["variables"]
+    assert isinstance(script_vars, ScriptVariables)
+    hass.states.async_set(person, "home", {"friendly_name": "Guest"})
+    rendered = script_vars.async_render(
+        hass, {"trigger": {"entity_id": person, "to_state": hass.states.get(person)}}
+    )
+    script = Script(hass, config["actions"], "test", "automation")
+    task = asyncio.create_task(script.async_run(rendered, context=Context()))
+    try:
+        async with asyncio.timeout(5):
+            while not hass.bus.async_listeners().get("telegram_callback"):
+                assert not task.done(), "Script stopped before listening for callbacks"
+                await asyncio.sleep(0.01)
+        action = "skip" if outcome == "skip" else "check_in"
+        hass.bus.async_fire(
+            "telegram_callback",
+            {
+                "data": f"/evisitor_{action}_{person}",
+                "id": "test-callback",
+                "chat_id": 123,
+                "message": {"message_id": 1},
+            },
+        )
+        if outcome == "failure":
+            with pytest.raises(HomeAssistantError, match="Residence city missing"):
+                await asyncio.wait_for(task, timeout=5)
+        else:
+            await asyncio.wait_for(task, timeout=5)
+    finally:
+        if not task.done():
+            await script.async_stop()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert [service for service, _ in calls[:2]] == [
+        "send_message",
+        "answer_callback_query",
+    ]
+    assert calls[2:] == {
+        "success": [
+            ("check_in_person", None),
+            ("edit_message", "*eVisitor*\n\nGuest checked in ✓"),
+        ],
+        "failure": [("check_in_person", None)],
+        "skip": [("edit_message", "*eVisitor*\n\nGuest not checked in")],
+    }[outcome]

@@ -310,44 +310,13 @@ action:
               minutes: "{{ notification_timeout_minutes | int }}"
             continue_on_timeout: false
 
-          # 1c. Telegram only: ack the callback (small toast popup)
-          # AND edit the original prompt message in place to reflect
-          # the outcome, removing the inline keyboard so the buttons
-          # cannot be tapped again. Companion notifications cannot be
-          # edited in place, so this branch is skipped for them; the
-          # original notification simply ages out.
-          - choose:
-              - conditions:
-                  - "{{ wait.trigger is not none }}"
-                  - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
-                sequence:
-                  - service: telegram_bot.answer_callback_query
-                    data:
-                      callback_query_id: "{{ wait.trigger.event.data.id }}"
-                      message: >-
-                        {%- if wait.trigger.event.data.data == action_check_in -%}
-                        {{ check_in_action_label }} ✓
-                        {%- else -%}
-                        {{ skip_action_label }} ✓
-                        {%- endif -%}
-                  - service: telegram_bot.edit_message
-                    data:
-                      # `message_id` + `chat_id` identify the original
-                      # prompt; both are carried by the callback event.
-                      message_id: "{{ wait.trigger.event.data.message.message_id }}"
-                      chat_id: "{{ wait.trigger.event.data.chat_id }}"
-                      parse_mode: markdown
-                      # Empty list strips the original inline keyboard
-                      # so the buttons disappear after the tap.
-                      inline_keyboard: []
-                      message: >-
-                        *{{ notification_title }}*
-
-                        {% if wait.trigger.event.data.data == action_check_in -%}
-                        {{ check_in_done_message.replace('{name}', person_name) }}
-                        {%- else -%}
-                        {{ skip_done_message.replace('{name}', person_name) }}
-                        {%- endif %}
+          - if:
+              - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
+            then:
+              - service: telegram_bot.answer_callback_query
+                continue_on_error: true
+                data:
+                  callback_query_id: "{{ wait.trigger.event.data.id }}"
 
           # 1d. Halt the automation if the user didn't pick "Check in".
           # Companion fires with `event.data.action`; Telegram with
@@ -359,6 +328,16 @@ action:
                     {{ (wait.trigger.event.data.action | default('')) != action_check_in
                        and (wait.trigger.event.data.data | default('')) != action_check_in }}
                 sequence:
+                  - if:
+                      - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
+                    then:
+                      - service: telegram_bot.edit_message
+                        data:
+                          message_id: "{{ wait.trigger.event.data.message.message_id }}"
+                          chat_id: "{{ wait.trigger.event.data.chat_id }}"
+                          parse_mode: markdown
+                          inline_keyboard: []
+                          message: "*{{ notification_title }}*\n\n{{ skip_done_message.replace('{name}', person_name) }}"
                   - stop: "User chose to skip; no check-in registered."
 
   # ============================================================
@@ -386,6 +365,19 @@ action:
         data:
           person: "{{ trigger.entity_id }}"
           stay_from: "{{ trigger.to_state.last_changed.isoformat() }}"
+
+  # A failed check-in stops the run before Telegram can announce success.
+  - if:
+      - "{{ mode == 'confirm' and platform == 'telegram' }}"
+      - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
+    then:
+      - service: telegram_bot.edit_message
+        data:
+          message_id: "{{ wait.trigger.event.data.message.message_id }}"
+          chat_id: "{{ wait.trigger.event.data.chat_id }}"
+          parse_mode: markdown
+          inline_keyboard: []
+          message: "*{{ notification_title }}*\n\n{{ check_in_done_message.replace('{name}', person_name) }}"
 
   # ============================================================
   # 3. Notify mode: passive informational notification after check-in.

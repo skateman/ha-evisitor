@@ -12,6 +12,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+import pytest
+
 # Import _payload.py directly from its file path. It has no HA imports
 # (by design), so this works without pulling Home Assistant into pytest.
 _PAYLOAD_PATH = (
@@ -203,18 +205,18 @@ def test_city_of_birth_handles_missing() -> None:
 
 
 def test_split_address_typical() -> None:
-    parts = _split_address("Hlavná 12 Trnava Slovačka Republika")
+    parts = _split_address("Hlavná 12 Trnava Slovačka Republika", _LOOKUPS["country"])
     assert parts.street == "Hlavná 12"
     assert parts.city == "Trnava"
 
 
 def test_split_address_short_string_returns_none_parts() -> None:
-    parts = _split_address("Foo")
+    parts = _split_address("Foo", _LOOKUPS["country"])
     assert parts.street is None and parts.city is None
 
 
 def test_split_address_none() -> None:
-    parts = _split_address(None)
+    parts = _split_address(None, _LOOKUPS["country"])
     assert parts.street is None and parts.city is None
 
 
@@ -331,6 +333,31 @@ def test_build_check_in_request_falls_back_when_lookups_miss() -> None:
     assert payload["CountryOfBirth"] == "HRV"
     assert payload["CountryOfResidence"] == "HRV"
     assert payload["TTPaymentCategory"] == "18"  # _DEFAULT_TT_PAYMENT_CATEGORY (owner-family)
+
+
+@pytest.mark.parametrize(
+    ("address", "city", "street"),
+    [
+        ("Zagreb Hrvatska", "Zagreb", None),
+        ("Ilica 1 Zagreb Hrvatska", "Zagreb", "Ilica 1"),
+        ("Hrvatska", None, None),
+    ],
+)
+def test_build_check_in_request_parses_one_word_country(
+    address: str, city: str | None, street: str | None
+) -> None:
+    request = build_check_in_request(
+        _guest({**_LATEST, "Address": address}),
+        PersonOptions(check_in_id_seed="stay-1"),
+        facility_code="0000001",
+        stay_window=StayWindow(datetime(2026, 5, 9, 15), datetime(2026, 5, 11, 10)),
+        lookup_cache=_LOOKUPS,
+    )
+    payload = request.to_payload()
+
+    assert payload["CountryOfResidence"] == "HRV"
+    assert payload.get("CityOfResidence") == city
+    assert payload.get("ResidenceAddress") == street
 
 
 def test_build_check_in_request_preserves_explicit_id_for_edits() -> None:
