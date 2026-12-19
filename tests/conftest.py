@@ -13,10 +13,28 @@ from __future__ import annotations
 
 import os
 import re
+from inspect import signature
+from types import SimpleNamespace
 
 import pytest
+from aiohttp import ClientResponse
+from aioresponses import core as aioresponses_core
 
 from pyevisitor import EVisitorConfig, Environment
+
+
+@pytest.fixture(autouse=True)
+def _aioresponses_stream_writer(monkeypatch):
+    """Supply aiohttp's stream writer for mocked responses with no network I/O."""
+    if "stream_writer" not in signature(ClientResponse).parameters:
+        return
+
+    class MockClientResponse(ClientResponse):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("stream_writer", SimpleNamespace(output_size=0))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(aioresponses_core, "ClientResponse", MockClientResponse)
 
 
 @pytest.fixture(autouse=True)
