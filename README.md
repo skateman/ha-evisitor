@@ -335,6 +335,8 @@ If you keep your config in git, you can also drop the YAML files manually into `
 
 All three run in `mode: parallel` so concurrent state changes from multiple persons don't block each other.
 
+Check-in requires a transition from a known away state to `home`. A tracker recovering from `unknown` or `unavailable`, or a person first appearing as `home` after startup, does not count as an arrival.
+
 #### Modes and platforms (auto_check_in + auto_check_out)
 
 The two presence-triggered blueprints share an identical three-mode UX via their `mode` input:
@@ -354,6 +356,8 @@ For `notify` and `confirm`, two notification platforms are supported via the `pl
   3. In the blueprint's *Create automation* form, set `Notification platform` → `Telegram bot`, `Telegram chat ID` → the numeric ID, and leave `Companion notify service` blank.
 
 Both blueprints always pass the actual presence-transition timestamp to the integration's service (`stay_from = trigger.to_state.last_changed` on the way in, `check_out_at = states[person].last_changed` on the way out — i.e. the moment the person last transitioned into their current state), so the registered prijava's `StayFrom` / check-out time matches reality — not the debounced / grace-period trigger time, not when the user tapped a button.
+
+Check-in buttons apply only to the prompt that sent them. A check-in confirmation is not applied if the guest is already checked in or their arrival has changed since the prompt. Expired Telegram check-in prompts have their buttons removed.
 
 ### Tests
 

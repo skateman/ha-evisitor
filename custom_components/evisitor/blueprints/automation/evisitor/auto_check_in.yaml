@@ -1,7 +1,8 @@
 blueprint:
   name: eVisitor – check in
   description: >-
-    When the mapped HA person becomes "home", check them into eVisitor.
+    When the mapped HA person arrives from a known away state, check
+    them into eVisitor. Tracker recovery is not an arrival.
     Three modes select how much user interaction the check-in needs:
 
     * **silent** — register the check-in immediately, no notification.
@@ -9,7 +10,7 @@ blueprint:
       passive notification telling you it happened.
     * **confirm** — send an actionable notification first; register
       only if the user taps "Check in" (rather than "Skip"). On
-      timeout the automation does nothing.
+      timeout nothing is registered and Telegram buttons are removed.
 
     For `notify` and `confirm`, pick the notification platform via the
     `platform` input:
@@ -29,8 +30,9 @@ blueprint:
       name: Person(s)
       description: >-
         One or more HA person entities. The check-in fires once per
-        person, when *that* person becomes home. Each chosen person
-        must be mapped in the eVisitor integration's options.
+        person, when *that* person becomes home from a known away state.
+        Each chosen person must be mapped in the eVisitor integration's
+        options.
       selector:
         entity:
           domain: person
@@ -160,11 +162,11 @@ blueprint:
     check_in_done_message:
       name: 'Telegram edit text: after check in'
       description: >-
-        Telegram only, confirm mode. After the user taps the check-in
-        button, the original prompt message is edited in-place to this
-        text (with inline buttons removed). The placeholder ``{name}``
-        is replaced with the person's friendly name. Has no effect on
-        Companion notifications (which cannot be edited in place).
+        Telegram only, confirm mode. After a successful check-in, the
+        original prompt is edited to this text (with inline buttons
+        removed). The placeholder ``{name}`` is replaced with the person's
+        friendly name. Has no effect on Companion notifications (which
+        cannot be edited in place).
       default: "{name} checked in ✓"
       selector:
         text:
@@ -214,20 +216,21 @@ variables:
   # would otherwise trip Home Assistant's static service-name
   # validator before the dead companion branch is ever reached.
   notify_service_name: !input notify_service
-  # Slash-prefixed so the same string works as a Telegram callback_data
-  # (which conventionally looks like a /command) and as a Companion
-  # action ID (which accepts any string).
-  action_check_in: "/evisitor_check_in_{{ trigger.entity_id }}"
-  action_skip: "/evisitor_skip_{{ trigger.entity_id }}"
   person_name: "{{ state_attr(trigger.entity_id, 'friendly_name') or trigger.entity_id }}"
   rendered_message: "{{ notification_message.replace('{name}', person_name) }}"
 
 trigger:
   - platform: state
     entity_id: !input person
+    not_from:
+      - "unknown"
+      - "unavailable"
     to: "home"
     for:
       minutes: !input presence_debounce_minutes
+
+condition:
+  - "{{ trigger.from_state is not none }}"
 
 action:
   # ============================================================
@@ -253,6 +256,12 @@ action:
       - conditions:
           - "{{ mode == 'confirm' }}"
         sequence:
+          # A callback belongs to one prompt, even when the same person
+          # leaves and returns while a previous run is still waiting.
+          - variables:
+              action_check_in: "/evisitor_check_in_{{ context.id }}"
+              action_skip: "/evisitor_skip_{{ context.id }}"
+
           # 1a. Send the actionable notification on the chosen platform.
           - choose:
               - conditions:
@@ -273,6 +282,7 @@ action:
                   - "{{ platform == 'telegram' }}"
                 sequence:
                   - service: telegram_bot.send_message
+                    response_variable: telegram_prompt
                     data:
                       # `chat_id` replaces the deprecated `target` parameter
                       # (HA removed `target` in 2026.9.0). Single integer
@@ -302,46 +312,66 @@ action:
                 event_type: telegram_callback
                 event_data:
                   data: "{{ action_check_in }}"
+                  chat_id: "{{ telegram_chat_id | int(0) }}"
               - platform: event
                 event_type: telegram_callback
                 event_data:
                   data: "{{ action_skip }}"
+                  chat_id: "{{ telegram_chat_id | int(0) }}"
             timeout:
               minutes: "{{ notification_timeout_minutes | int }}"
-            continue_on_timeout: false
+            continue_on_timeout: true
 
           - if:
-              - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
+              - "{{ wait.completed and wait.trigger.event.event_type == 'telegram_callback' }}"
             then:
               - service: telegram_bot.answer_callback_query
                 continue_on_error: true
                 data:
                   callback_query_id: "{{ wait.trigger.event.data.id }}"
+                  message: ""
 
-          # 1d. Halt the automation if the user didn't pick "Check in".
-          # Companion fires with `event.data.action`; Telegram with
-          # `event.data.data`. Check both, using `| default('')` so
-          # a missing field doesn't error.
-          - choose:
-              - conditions:
-                  - >-
-                    {{ (wait.trigger.event.data.action | default('')) != action_check_in
-                       and (wait.trigger.event.data.data | default('')) != action_check_in }}
-                sequence:
-                  - if:
-                      - "{{ wait.trigger.event.event_type == 'telegram_callback' }}"
-                    then:
-                      - service: telegram_bot.edit_message
-                        data:
-                          message_id: "{{ wait.trigger.event.data.message.message_id }}"
-                          chat_id: "{{ wait.trigger.event.data.chat_id }}"
-                          parse_mode: markdown
-                          inline_keyboard: []
-                          message: "*{{ notification_title }}*\n\n{{ skip_done_message.replace('{name}', person_name) }}"
-                  - stop: "User chose to skip; no check-in registered."
+          - variables:
+              stop_reason: >-
+                {%- if not wait.completed -%}
+                  expired
+                {%- elif action_skip in [wait.trigger.event.data.action | default(''),
+                                         wait.trigger.event.data.data | default('')] -%}
+                  skipped
+                {%- elif is_state(checked_in_entity, 'on') -%}
+                  already_checked_in
+                {%- elif not is_state(trigger.entity_id, 'home')
+                    or states[trigger.entity_id].last_changed != trigger.to_state.last_changed -%}
+                  stale_arrival
+                {%- endif -%}
+          - if:
+              - "{{ stop_reason != '' }}"
+            then:
+              - if:
+                  - "{{ platform == 'telegram' }}"
+                then:
+                  - service: telegram_bot.edit_message
+                    continue_on_error: true
+                    data:
+                      message_id: "{{ telegram_prompt.chats[0].message_id }}"
+                      chat_id: "{{ telegram_prompt.chats[0].chat_id }}"
+                      parse_mode: markdown
+                      inline_keyboard: []
+                      message: >-
+                        {{ '*' ~ notification_title ~ '*\n\n' }}
+                        {%- if stop_reason == 'expired' -%}
+                        Check-in request for {{ person_name }} expired.
+                        {%- elif stop_reason == 'skipped' -%}
+                        {{ skip_done_message.replace('{name}', person_name) }}
+                        {%- elif stop_reason == 'already_checked_in' -%}
+                        {{ person_name }} is already checked in.
+                        {%- else -%}
+                        Check-in request for {{ person_name }} no longer matches their arrival.
+                        {%- endif %}
+              - stop: "Confirmation expired, was skipped, or no longer needs a check-in."
 
   # ============================================================
-  # 2. Check in (reached unless mode=confirm and user skipped).
+  # 2. Check in (after a valid approval in confirm mode).
   # ============================================================
   - choose:
       - conditions:
@@ -373,8 +403,8 @@ action:
     then:
       - service: telegram_bot.edit_message
         data:
-          message_id: "{{ wait.trigger.event.data.message.message_id }}"
-          chat_id: "{{ wait.trigger.event.data.chat_id }}"
+          message_id: "{{ telegram_prompt.chats[0].message_id }}"
+          chat_id: "{{ telegram_prompt.chats[0].chat_id }}"
           parse_mode: markdown
           inline_keyboard: []
           message: "*{{ notification_title }}*\n\n{{ check_in_done_message.replace('{name}', person_name) }}"

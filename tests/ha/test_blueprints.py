@@ -11,18 +11,23 @@ hassfest tooling.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from homeassistant.components.automation.config import async_validate_config_item
 from homeassistant.components.blueprint.models import Blueprint, BlueprintInputs
 from homeassistant.components.blueprint.schemas import BLUEPRINT_SCHEMA
-from homeassistant.core import Context, HomeAssistant, ServiceCall
+from homeassistant.core import Context, HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.script import Script
 from homeassistant.helpers.script_variables import ScriptVariables
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 from homeassistant.util import yaml as ha_yaml
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 BLUEPRINT_DIR = (
     Path(__file__).resolve().parents[2]
@@ -171,10 +176,10 @@ async def test_blueprint_substitutes_and_validates_with_telegram_defaults(
     assert validated is not None
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "skip"])
-async def test_telegram_check_in_reports_only_confirmed_outcome(
-    hass: HomeAssistant, outcome: str
-) -> None:
+PERSON = "person.demo_user"
+
+
+def _check_in_config(**overrides: Any) -> dict[str, Any]:
     path = BLUEPRINT_DIR / "auto_check_in.yaml"
     blueprint = Blueprint(
         ha_yaml.load_yaml(str(path)),
@@ -182,75 +187,198 @@ async def test_telegram_check_in_reports_only_confirmed_outcome(
         path=str(path),
         schema=BLUEPRINT_SCHEMA,
     )
-    person = "person.demo_user"
     inputs = BlueprintInputs(
         blueprint,
         {
             "use_blueprint": {
                 "path": path.name,
                 "input": {
-                    "person": [person],
+                    "person": [PERSON],
                     "platform": "telegram",
                     "telegram_chat_id": "123",
+                    **overrides,
                 },
             },
-            "alias": "test",
+            "alias": "check-in test",
         },
     )
-    config = await async_validate_config_item(hass, "test", inputs.async_substitute())
-    assert config is not None
-    calls: list[tuple[str, str | None]] = []
+    return inputs.async_substitute()
+
+
+async def test_check_in_ignores_tracker_recovery_but_debounces_confirmed_arrival(
+    hass: HomeAssistant, freezer
+) -> None:
+    calls: list[dict[str, Any]] = []
 
     async def record(call: ServiceCall) -> None:
-        calls.append((call.service, call.data.get("message")))
-        if call.service == "check_in_person" and outcome == "failure":
-            raise HomeAssistantError("Residence city missing")
+        calls.append(call.data)
 
-    for service in ("send_message", "answer_callback_query", "edit_message"):
-        hass.services.async_register("telegram_bot", service, record)
     hass.services.async_register("evisitor", "check_in_person", record)
+    config = _check_in_config(mode="silent", presence_debounce_minutes=15)
+    assert await async_setup_component(hass, "automation", {"automation": [config]})
+    await hass.async_block_till_done()
+
+    async def advance(minutes: int) -> None:
+        freezer.tick(timedelta(minutes=minutes))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    for previous in (None, "unknown", "unavailable"):
+        if previous is not None:
+            hass.states.async_set(PERSON, previous)
+            await hass.async_block_till_done()
+        hass.states.async_set(PERSON, "home")
+        await hass.async_block_till_done()
+        await advance(16)
+        assert not calls
+
+    hass.states.async_set(PERSON, "work")
+    hass.states.async_set(PERSON, "home")
+    arrival = hass.states.get(PERSON)
+    assert arrival is not None
+    await hass.async_block_till_done()
+    await advance(14)
+    assert not calls
+    await advance(2)
+    assert calls == [{"person": PERSON, "stay_from": arrival.last_changed.isoformat()}]
+
+
+@pytest.fixture
+async def check_in_script(hass: HomeAssistant):
+    config = await async_validate_config_item(
+        hass, "test", _check_in_config(notification_timeout_minutes=1)
+    )
+    assert config is not None
     script_vars = config["variables"]
     assert isinstance(script_vars, ScriptVariables)
-    hass.states.async_set(person, "home", {"friendly_name": "Guest"})
-    rendered = script_vars.async_render(
-        hass, {"trigger": {"entity_id": person, "to_state": hass.states.get(person)}}
-    )
-    script = Script(hass, config["actions"], "test", "automation")
-    task = asyncio.create_task(script.async_run(rendered, context=Context()))
-    try:
+    script = Script(hass, config["actions"], "test", "automation", script_mode="parallel")
+    tasks = []
+
+    async def start():
+        hass.states.async_set(PERSON, "home", {"friendly_name": "Guest"})
+        rendered = script_vars.async_render(
+            hass, {"trigger": {"entity_id": PERSON, "to_state": hass.states.get(PERSON)}}
+        )
+        listeners_before = hass.bus.async_listeners().get("telegram_callback", 0)
+        task = asyncio.create_task(script.async_run(rendered, context=Context()))
+        tasks.append(task)
         async with asyncio.timeout(5):
-            while not hass.bus.async_listeners().get("telegram_callback"):
+            while (
+                hass.bus.async_listeners().get("telegram_callback", 0)
+                < listeners_before + 2
+            ):
                 assert not task.done(), "Script stopped before listening for callbacks"
                 await asyncio.sleep(0.01)
-        action = "skip" if outcome == "skip" else "check_in"
-        hass.bus.async_fire(
-            "telegram_callback",
-            {
-                "data": f"/evisitor_{action}_{person}",
-                "id": "test-callback",
-                "chat_id": 123,
-                "message": {"message_id": 1},
-            },
-        )
-        if outcome == "failure":
-            with pytest.raises(HomeAssistantError, match="Residence city missing"):
-                await asyncio.wait_for(task, timeout=5)
-        else:
-            await asyncio.wait_for(task, timeout=5)
-    finally:
-        if not task.done():
-            await script.async_stop()
-        await asyncio.gather(task, return_exceptions=True)
+        return task
 
-    assert [service for service, _ in calls[:2]] == [
-        "send_message",
-        "answer_callback_query",
-    ]
-    assert calls[2:] == {
+    try:
+        yield start
+    finally:
+        await script.async_stop()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.fixture
+def check_in_calls(hass: HomeAssistant, request):
+    calls: list[ServiceCall] = []
+
+    async def record(call: ServiceCall) -> dict[str, Any] | None:
+        calls.append(call)
+        if call.service == "send_message":
+            return {"chats": [{"chat_id": 123, "message_id": len(calls)}]}
+        if call.service == "check_in_person" and getattr(request, "param", False):
+            raise HomeAssistantError("Residence city missing")
+        return None
+
+    hass.services.async_register(
+        "telegram_bot", "send_message", record, supports_response=SupportsResponse.OPTIONAL
+    )
+    for service in ("answer_callback_query", "edit_message"):
+        hass.services.async_register("telegram_bot", service, record)
+    hass.services.async_register("evisitor", "check_in_person", record)
+    return calls
+
+
+def _reply_to_prompt(hass: HomeAssistant, call: ServiceCall, *, skip: bool = False) -> None:
+    button = call.data["inline_keyboard"][0].split(", ")[int(skip)]
+    hass.bus.async_fire(
+        "telegram_callback",
+        {"data": button.split(":", 1)[1], "id": "test-callback", "chat_id": 123},
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "check_in_calls"),
+    [
+        ("success", False),
+        ("failure", True),
+        ("skip", False),
+        ("timeout", False),
+        ("already_in", False),
+    ],
+    indirect=["check_in_calls"],
+)
+async def test_telegram_check_in_reports_only_confirmed_outcome(
+    hass: HomeAssistant, check_in_script, check_in_calls, outcome: str
+) -> None:
+    task = await check_in_script()
+    if outcome == "timeout":
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=2))
+        expected_prefix = ["send_message"]
+    else:
+        if outcome == "already_in":
+            hass.states.async_set("binary_sensor.demo_user_checked_in", "on")
+        _reply_to_prompt(hass, check_in_calls[0], skip=outcome == "skip")
+        expected_prefix = ["send_message", "answer_callback_query"]
+
+    if outcome == "failure":
+        with pytest.raises(HomeAssistantError, match="Residence city missing"):
+            await asyncio.wait_for(task, timeout=5)
+    else:
+        await asyncio.wait_for(task, timeout=5)
+
+    prefix_length = len(expected_prefix)
+    assert [call.service for call in check_in_calls[:prefix_length]] == expected_prefix
+    remaining = check_in_calls[prefix_length:]
+    assert [(call.service, call.data.get("message")) for call in remaining] == {
         "success": [
             ("check_in_person", None),
             ("edit_message", "*eVisitor*\n\nGuest checked in ✓"),
         ],
         "failure": [("check_in_person", None)],
         "skip": [("edit_message", "*eVisitor*\n\nGuest not checked in")],
+        "timeout": [("edit_message", "*eVisitor*\n\nCheck-in request for Guest expired.")],
+        "already_in": [("edit_message", "*eVisitor*\n\nGuest is already checked in.")],
     }[outcome]
+    if outcome != "failure":
+        assert check_in_calls[-1].data["message_id"] == 1
+        assert check_in_calls[-1].data["inline_keyboard"] == []
+
+
+async def test_telegram_check_in_ignores_reply_to_superseded_arrival(
+    hass: HomeAssistant, check_in_script, check_in_calls
+) -> None:
+    old_task = await check_in_script()
+    hass.states.async_set(PERSON, "not_home")
+    new_task = await check_in_script()
+
+    _reply_to_prompt(hass, check_in_calls[0])
+    await asyncio.wait_for(old_task, timeout=5)
+    assert not new_task.done()
+    assert [call.service for call in check_in_calls] == [
+        "send_message",
+        "send_message",
+        "answer_callback_query",
+        "edit_message",
+    ]
+    assert check_in_calls[-1].data["message_id"] == 1
+    assert "no longer matches their arrival" in check_in_calls[-1].data["message"]
+
+    _reply_to_prompt(hass, check_in_calls[1])
+    await asyncio.wait_for(new_task, timeout=5)
+    assert [call.service for call in check_in_calls[-3:]] == [
+        "answer_callback_query",
+        "check_in_person",
+        "edit_message",
+    ]
+    assert check_in_calls[-1].data["message_id"] == 2
